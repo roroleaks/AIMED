@@ -2,6 +2,9 @@ import { defineConfig, devices } from "@playwright/test";
 
 const PROD_URL = process.env.AIMED_PROD_URL;
 const BASE_URL = PROD_URL || "http://127.0.0.1:3000";
+// Optional: point at a pre-installed Chromium when the pinned Playwright
+// browser build is not downloaded (e.g. sandboxed CI/cloud containers).
+const CHROMIUM_PATH = process.env.PW_CHROMIUM_EXECUTABLE_PATH;
 
 export default defineConfig({
   testDir: "./tests",
@@ -17,6 +20,7 @@ export default defineConfig({
     baseURL: BASE_URL,
     trace: "on-first-retry",
     screenshot: "only-on-failure",
+    ...(CHROMIUM_PATH ? { launchOptions: { executablePath: CHROMIUM_PATH } } : {}),
   },
   projects: [
     {
