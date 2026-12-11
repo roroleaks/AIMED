@@ -328,6 +328,47 @@ export function ncbiSlot(): Promise<void> {
   return rateSlot("ncbi", Date.now() < ncbiPenaltyUntil ? Math.max(base * 3, 1000) : base);
 }
 
+const NCBI_MAX_ATTEMPTS = 3;
+
+function ncbiRetryDelayMs(response: Response, attempt: number): number {
+  const retryAfter = response.headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    const requestedMs = Number.isFinite(seconds)
+      ? seconds * 1000
+      : Date.parse(retryAfter) - Date.now();
+    if (Number.isFinite(requestedMs)) return Math.max(0, Math.min(requestedMs, 10_000));
+  }
+  return 500 * 2 ** attempt;
+}
+
+async function fetchNcbiWithRetry(url: string, operation: "esearch" | "esummary"): Promise<Response> {
+  for (let attempt = 0; attempt < NCBI_MAX_ATTEMPTS; attempt++) {
+    await ncbiSlot();
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        headers: { "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(API_TIMEOUT_MS)
+      });
+    } catch (err) {
+      if (attempt === NCBI_MAX_ATTEMPTS - 1) throw err;
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
+      continue;
+    }
+
+    if (response.ok) return response;
+
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt === NCBI_MAX_ATTEMPTS - 1) {
+      throw new Error(`PubMed ${operation} HTTP ${response.status}`);
+    }
+    if (response.status === 429) noteNcbiThrottle();
+    await new Promise(resolve => setTimeout(resolve, ncbiRetryDelayMs(response, attempt)));
+  }
+  throw new Error(`PubMed ${operation} failed after retries`);
+}
+
 /**
  * Strips HTML tags (including JATS XML tags from CrossRef) and decodes standard entities.
  */
@@ -877,24 +918,14 @@ export async function fetchPubMedArticles(query: string, maxResults = 6, questio
   const esearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=${maxResults * 2}&sort=relevance&term=${encodeURIComponent(term)}${apiKeyParam}`;
 
   try {
-    await ncbiSlot();
-    const searchRes = await fetch(esearchUrl, {
-      headers: { "User-Agent": USER_AGENT },
-      signal: AbortSignal.timeout(API_TIMEOUT_MS)
-    });
-    if (!searchRes.ok) throw new Error(`PubMed esearch HTTP ${searchRes.status}`);
+    const searchRes = await fetchNcbiWithRetry(esearchUrl, "esearch");
 
     const searchData = await searchRes.json();
     const ids = ((searchData?.esearchresult?.idlist as string[]) || []).slice(0, maxResults);
     if (!ids.length) return [];
 
     const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id=${ids.join(",")}${apiKeyParam}`;
-    await ncbiSlot();
-    const sumRes = await fetch(summaryUrl, {
-      headers: { "User-Agent": USER_AGENT },
-      signal: AbortSignal.timeout(API_TIMEOUT_MS)
-    });
-    if (!sumRes.ok) throw new Error(`PubMed esummary HTTP ${sumRes.status}`);
+    const sumRes = await fetchNcbiWithRetry(summaryUrl, "esummary");
 
     const sumData = await sumRes.json();
     const result = (sumData?.result as Record<string, ESummaryDoc>) || {};

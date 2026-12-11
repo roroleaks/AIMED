@@ -379,6 +379,43 @@ const CANNED: Record<string, unknown> = {
   }
 };
 
+test("LS11c. PubMed retries transient rate limits and returns recovered results", async () => {
+  resetSourceCooldownsForTests();
+  const originalFetch = globalThis.fetch;
+  let esearchAttempts = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("esearch.fcgi")) {
+      esearchAttempts++;
+      if (esearchAttempts < 3) {
+        return new Response("Rate limited", { status: 429, headers: { "Retry-After": "0" } });
+      }
+      return new Response(JSON.stringify({ esearchresult: { idlist: ["12345"] } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      result: {
+        "12345": {
+          title: "A randomized trial",
+          sortfirstauthor: "Smith J",
+          pubdate: "2024",
+          fulljournalname: "Example Journal",
+          pubtype: ["Randomized Controlled Trial"]
+        }
+      }
+    }), { status: 200 });
+  }) as FetchFn;
+
+  try {
+    const articles = await fetchPubMedArticles("clinical trial", 1);
+    assert.equal(esearchAttempts, 3, "Should retry a rate-limited search twice");
+    assert.equal(articles[0]?.pmid, "12345");
+    assert.equal(articles[0]?.title, "A randomized trial");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSourceCooldownsForTests();
+  }
+});
+
 test("LS12. resolveMandatorySources always returns every source, whatever is requested", () => {
   assert.deepEqual(resolveMandatorySources(), ALL_LITERATURE_SOURCES);
   assert.equal(ALL_LITERATURE_SOURCES.length, SEARCH_SOURCE_OPTIONS.length);
